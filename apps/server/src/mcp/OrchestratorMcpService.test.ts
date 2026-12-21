@@ -45,6 +45,9 @@ import {
 import * as ProviderContinuationRequests from "@t3tools/provider-core/server/ProviderContinuationRequests";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import * as DateTime from "effect/DateTime";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as ProcessRunner from "../processRunner.ts";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -4127,6 +4130,109 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
       }),
     );
   });
+
+  it.effect("applies the host delegation policy only to new unpinned local tasks", () =>
+    Effect.gen(function* () {
+      const requests: string[] = [];
+      const runner = ProcessRunner.ProcessRunner.of({
+        run: (input) =>
+          Effect.sync(() => {
+            requests.push(input.stdin ?? "");
+            return {
+              code: ChildProcessSpawner.ExitCode(0),
+              stdout: JSON.stringify(
+                ["missing", "other-model"].map((model) => ({
+                  providerInstanceId: codexInstanceId,
+                  model,
+                })),
+              ),
+              stderr: "",
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            };
+          }),
+      });
+      const commands: OrchestrationV2ServerCommand[] = [];
+      const task = makeSubagent({
+        id: taskId,
+        threadId: parentThreadId,
+        childThreadId,
+        providerInstanceId: codexInstanceId,
+        model: "other-model",
+        status: "running",
+      });
+      const provider = providerSnapshot({
+        instanceId: codexInstanceId,
+        driver: ProviderDriverKind.make("codex"),
+        model: "gpt-5.4",
+      });
+      const layer = layerOrchestratorMcp({
+        providers: [
+          {
+            ...provider,
+            models: [
+              ...provider.models,
+              { slug: "other-model", name: "other-model", isCustom: false, capabilities: null },
+            ],
+          },
+        ],
+        adapterInstanceIds: [codexInstanceId],
+        wrapThreads: (real) =>
+          ThreadManagementService.ThreadManagementService.of({
+            ...real,
+            hasReceipt: () => Effect.succeed(commands.length === 2),
+            assertProviderInstanceEnabled: () => Effect.void,
+            getThreadRecords: (id) =>
+              Effect.succeed(
+                id === parentThreadId
+                  ? parentProjection(commands.length ? [task] : [])
+                  : childProjection,
+              ),
+            dispatch: (command) =>
+              Effect.sync(() => {
+                commands.push(command);
+                return { sequence: 1, storedEvents: [subagentUpdatedEvent(1, task)] };
+              }),
+          }),
+      }).pipe(Layer.provide(Layer.succeed(ProcessRunner.ProcessRunner, runner)));
+      yield* Effect.gen(function* () {
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        for (const target of [undefined, { model: "gpt-5.4" }, undefined]) {
+          yield* service.delegateTask(scope, {
+            task: "Review the change.",
+            role: "research",
+            clientRequestId: target ? "explicit" : "policy-test",
+            ...(target ? { target } : {}),
+          });
+        }
+        assert.equal(requests.length, 1);
+        assert.deepEqual(JSON.parse(requests[0]!), {
+          role: "research",
+          parentThreadId,
+          clientRequestId: "policy-test",
+          task: "Review the change.",
+        });
+        assert.deepEqual(
+          commands.map((c) => c.type === "delegated_task.request" && c.modelSelection.model),
+          ["other-model", "gpt-5.4", "gpt-5.4"],
+        );
+      }).pipe(
+        Effect.provide(
+          Layer.merge(
+            layer,
+            ConfigProvider.layer(
+              ConfigProvider.fromUnknown({
+                T3CODE_DELEGATION_POLICY: "/host/select-model",
+              }),
+            ),
+          ),
+        ),
+      );
+    }),
+  );
 
   it.effect(
     "inherits delegated options, merges overrides, and resets on explicit clearing or a new target",

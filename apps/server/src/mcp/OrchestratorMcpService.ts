@@ -35,7 +35,7 @@ import {
   type OrchestratorMcpScheduledTask,
   type OrchestratorMcpScheduleTaskInput,
   type OrchestratorMcpScheduleTaskResult,
-  type OrchestratorMcpTarget,
+  OrchestratorMcpTarget,
   type OrchestratorMcpTaskCancelInput,
   type OrchestratorMcpTaskCancelResult,
   type OrchestratorMcpUpdateScheduledTaskInput,
@@ -89,6 +89,9 @@ import {
   visibleThreadPullRequests,
 } from "../sourceControl/threadPullRequests.ts";
 import * as Clock from "effect/Clock";
+import * as Config from "effect/Config";
+import { isAbsolutePath, isNetworkPath } from "@t3tools/shared/path";
+import * as ProcessRunner from "../processRunner.ts";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
@@ -294,6 +297,67 @@ export const isThreadManagementError = Schema.is(ThreadManagementService.ThreadM
 function failure(code: OrchestratorMcpFailure["code"], message: string): OrchestratorMcpFailure {
   return new OrchestratorMcpFailure({ code, message });
 }
+
+const encodePolicyInput = Schema.encodeEffect(Schema.fromJsonString(Schema.Unknown));
+const decodeTargets = Schema.decodeUnknownEffect(
+  Schema.fromJsonString(Schema.Array(OrchestratorMcpTarget)),
+);
+
+const delegationTargets = Effect.fn("OrchestratorMcpService.delegationTargets")(function* (
+  runner: Option.Option<ProcessRunner.ProcessRunner["Service"]>,
+  parentThreadId: ThreadId,
+  input: OrchestratorMcpDelegateTaskInput,
+) {
+  const { role, target, clientRequestId, task } = input;
+  if (
+    !role ||
+    role === "general" ||
+    target?.model !== undefined ||
+    target?.providerInstanceId !== undefined ||
+    target?.driverKind !== undefined ||
+    target?.options !== undefined
+  )
+    return [];
+  const error = failure(
+    "orchestration_error",
+    "Unable to resolve the configured delegation policy.",
+  );
+  const path = yield* Config.String("T3CODE_DELEGATION_POLICY").pipe(
+    Config.option,
+    Effect.mapError(() => error),
+  );
+  if (Option.isNone(path)) return [];
+  if (Option.isNone(runner) || !isAbsolutePath(path.value) || isNetworkPath(path.value)) {
+    return yield* error;
+  }
+  const result = yield* runner.value
+    .run({
+      command: path.value,
+      args: [],
+      stdin: yield* encodePolicyInput({ parentThreadId, clientRequestId, role, task }).pipe(
+        Effect.mapError(() => error),
+      ),
+      timeout: "2 seconds",
+      maxOutputBytes: 16384,
+    })
+    .pipe(Effect.mapError(() => error));
+  if (result.code !== 0 || result.stdoutInvalidUtf8) return yield* error;
+  const targets = yield* decodeTargets(result.stdout).pipe(Effect.mapError(() => error));
+  if (
+    targets.length > 8 ||
+    targets.some(
+      (item) =>
+        !item.providerInstanceId ||
+        !item.model ||
+        item.environmentId !== undefined ||
+        item.projectId !== undefined ||
+        item.driverKind !== undefined,
+    )
+  ) {
+    return yield* error;
+  }
+  return targets;
+});
 
 export function threadManagementFailure(error: unknown): OrchestratorMcpFailure {
   if (!isThreadManagementError(error)) return failure("orchestration_error", errorMessage(error));
@@ -1606,6 +1670,7 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const digest = yield* Digest.Digest;
   const threadManagement = yield* ThreadManagementService.ThreadManagementService;
+  const policyRunner = yield* Effect.serviceOption(ProcessRunner.ProcessRunner);
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const providerAdapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
   const scheduledTasks = yield* ScheduledTaskService.ScheduledTaskService;
@@ -3385,14 +3450,29 @@ const make = Effect.gen(function* () {
         operation: "delegate-task",
       });
       const isRetryOfAcceptedDelegation = yield* threadManagement.hasReceipt(commandId);
-      const target = yield* resolveTargetRechecking({
-        parent,
-        target: input.target,
-        providers,
-        cwd: yield* parentWorkspaceCwd(parent),
-        skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
-        skipAgentModeRefusal: isRetryOfAcceptedDelegation,
-      });
+      const candidates = isRetryOfAcceptedDelegation
+        ? []
+        : yield* delegationTargets(policyRunner, parent.thread.id, input);
+      const cwd = yield* parentWorkspaceCwd(parent);
+      const resolveCandidate = (target: OrchestratorMcpTarget | undefined) =>
+        resolveTargetRechecking({
+          parent,
+          target,
+          providers,
+          cwd,
+          skipProjectEnablementFilter: isRetryOfAcceptedDelegation,
+          skipAgentModeRefusal: isRetryOfAcceptedDelegation,
+        });
+      let resolution = resolveCandidate(candidates[0] ?? input.target);
+      for (const candidate of candidates.slice(1)) {
+        resolution = resolution.pipe(
+          Effect.catchIf(
+            (error) => error.code === "provider_unavailable" || error.code === "model_unavailable",
+            () => resolveCandidate(candidate),
+          ),
+        );
+      }
+      const target = yield* resolution;
       const runtimeMode = yield* resolveRuntimeMode(
         parent.thread.runtimeMode,
         input.runtimeMode,
